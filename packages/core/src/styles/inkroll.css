@@ -353,31 +353,31 @@
   box-sizing: border-box;
 }
 
-.pad-compact  { padding: 20px; }
-.pad-normal   { padding: 28px; }
-.pad-spacious { padding: 32px; }
+.inkroll-card.pad-compact  { padding: 20px; }
+.inkroll-card.pad-normal   { padding: 28px; }
+.inkroll-card.pad-spacious { padding: 32px; }
 @media (min-width: 768px) {
-  .pad-compact  { padding: 24px; }
-  .pad-normal   { padding: 32px; }
-  .pad-spacious { padding: 40px; }
+  .inkroll-card.pad-compact  { padding: 24px; }
+  .inkroll-card.pad-normal   { padding: 32px; }
+  .inkroll-card.pad-spacious { padding: 40px; }
 }
 
-.card-title {
+.inkroll-card .card-title {
   margin-bottom: 24px;
   border-bottom: 1px solid var(--md-border);
   padding-bottom: 12px;
 }
-.card-title h1 {
+.inkroll-card .card-title h1 {
   margin: 0;
   font-size: 24px;
   font-weight: 700;
   letter-spacing: -0.025em;
 }
 @media (min-width: 768px) {
-  .card-title h1 { font-size: 26px; }
+  .inkroll-card .card-title h1 { font-size: 26px; }
 }
 
-.card-footer {
+.inkroll-card .card-footer {
   margin-top: 32px;
   padding-top: 16px;
   border-top: 1px solid var(--md-border);
@@ -386,6 +386,6 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   letter-spacing: 0.025em;
 }
-.card-footer.center { text-align: center; }
-.card-footer.right  { text-align: right; }
+.inkroll-card .card-footer.center { text-align: center; }
+.inkroll-card .card-footer.right  { text-align: right; }
 

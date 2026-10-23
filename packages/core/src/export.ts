@@ -71,18 +71,48 @@ export async function exportElement(
   }
 
   const wrap = document.createElement('div');
+  wrap.style.cssText = 'width: 100%; height: 100%; margin: 0; padding: 0;';
   wrap.appendChild(clone);
+  clone.style.setProperty('margin', '0', 'important');
+  clone.style.setProperty('width', '100%', 'important');
+  clone.style.setProperty('height', '100%', 'important');
+  clone.style.setProperty('min-height', '100%', 'important');
+  clone.style.setProperty('box-sizing', 'border-box', 'important');
+
   const xml = new XMLSerializer().serializeToString(wrap);
 
   const targetW =
     parseFloat(element.getAttribute('data-target-width') || '') || element.offsetWidth || 500;
+
+  const cardRect = element.getBoundingClientRect();
+  let naturalH = Math.max(
+    element.scrollHeight || 0,
+    element.offsetHeight || 0,
+    Math.ceil(cardRect.height || 0)
+  );
+  const footerEl = element.querySelector('.card-footer') as HTMLElement | null;
+  if (footerEl) {
+    const footerRect = footerEl.getBoundingClientRect();
+    const iframeWin = element.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null);
+    const computed = iframeWin && iframeWin.getComputedStyle ? iframeWin.getComputedStyle(element) : null;
+    const padB = computed ? (parseFloat(computed.paddingBottom || '0') || 0) : 0;
+    const footerBottomRel = Math.ceil((footerRect.bottom - cardRect.top) + padB);
+    naturalH = Math.max(naturalH, footerBottomRel);
+  }
+
   const targetH =
-    parseFloat(element.getAttribute('data-target-height') || '') || element.offsetHeight || 300;
+    parseFloat(element.getAttribute('data-target-height') || '') || naturalH || 300;
   const exportW = parseFloat(element.getAttribute('data-export-width') || '');
   const exportH = parseFloat(element.getAttribute('data-export-height') || '');
 
   const width = targetW;
   const height = targetH;
+
+  const MAX_CANVAS_DIM = 16384;
+  let safeScale = scale;
+  if (height * safeScale > MAX_CANVAS_DIM) {
+    safeScale = Math.max(0.5, Math.floor((MAX_CANVAS_DIM / height) * 100) / 100);
+  }
 
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"` +
@@ -100,8 +130,8 @@ export async function exportElement(
   });
 
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(scale === 3 && exportW ? exportW : width * scale);
-  canvas.height = Math.round(scale === 3 && exportH ? exportH : height * scale);
+  canvas.width = Math.round(scale === 3 && exportW ? exportW : width * safeScale);
+  canvas.height = Math.round(scale === 3 && exportH ? exportH : height * safeScale);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('无法创建 Canvas 上下文');
 
@@ -121,17 +151,35 @@ export function downloadDataUrl(dataUrl: string, filename: string): void {
   document.body.removeChild(a);
 }
 
-let offscreenHost: HTMLElement | null = null;
+let offscreenIframe: HTMLIFrameElement | null = null;
 function getOffscreenHost(): HTMLElement {
-  if (!offscreenHost) {
-    offscreenHost = document.createElement('div');
-    offscreenHost.setAttribute('data-inkroll-host', '');
-    offscreenHost.style.cssText =
-      'position:fixed;left:-99999px;top:0;width:0;height:0;overflow:hidden;pointer-events:none;opacity:0;z-index:-1;' +
-      'font-size:15px;line-height:1.7;letter-spacing:normal;text-align:left;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;';
-    document.body.appendChild(offscreenHost);
+  if (typeof document !== 'undefined') {
+    const contaminatedStyle = document.getElementById('inkroll-runtime-css');
+    if (contaminatedStyle && contaminatedStyle.parentNode) {
+      contaminatedStyle.parentNode.removeChild(contaminatedStyle);
+    }
   }
-  return offscreenHost;
+
+  if (!offscreenIframe || !offscreenIframe.contentDocument || !offscreenIframe.contentDocument.body) {
+    if (offscreenIframe && offscreenIframe.parentNode) {
+      offscreenIframe.parentNode.removeChild(offscreenIframe);
+    }
+    offscreenIframe = document.createElement('iframe');
+    offscreenIframe.setAttribute('data-inkroll-iframe', '');
+    offscreenIframe.style.cssText =
+      'position:fixed;left:-99999px;top:0;width:1200px;height:0;visibility:hidden;border:0;pointer-events:none;opacity:0;z-index:-1;';
+    document.body.appendChild(offscreenIframe);
+
+    const doc = offscreenIframe.contentDocument || offscreenIframe.contentWindow!.document;
+    doc.open();
+    doc.write(
+      '<!DOCTYPE html><html><head><style>' +
+      (CORE_EMBEDDED_CSS || '') +
+      '</style></head><body style="margin:0;padding:0;background:transparent;"></body></html>'
+    );
+    doc.close();
+  }
+  return offscreenIframe.contentDocument!.body;
 }
 
 export async function renderToImage(
