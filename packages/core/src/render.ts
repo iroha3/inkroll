@@ -279,15 +279,29 @@ export const SCENE_SPECS: Record<ScenePreset, SceneSpec> = {
  *   原生正确闭合/重开；列表项跨页续排不显示 marker，ol 以原逻辑序号 start 续排。
  */
 
-/** 页脚槽恒定高度：不随水印显示与否变化，保证每页正文容量稳定一致 */
-const FOOTER_SLOT_PX = 44;
+/** 页脚槽：由探测页脚实测高度决定，与水印开关无关，保证每页正文容量稳定一致 */
+const FOOTER_PROBE_TEXT = 'probe';
 
 /** 行盒判定阈值：行距远大于行内上下标（~ ^）造成的少量纵向偏移 */
 const LINE_TOP_EPSILON = 10;
 
 interface LayoutCut {
-  container: Node;
+  /** 文本切点：文本节点；元素切点：切点之前的那个子元素节点 */
+  node: Node;
+  /** 文本切点的字符偏移（原始坐标）；元素切点为 BEFORE_ELEMENT */
   offset: number;
+}
+
+const BEFORE_ELEMENT = -1;
+
+/**
+ * 解析元素切点为（容器, 子节点索引）：切点存为"该元素之前"的节点引用，
+ * 使用时常解析，天然免疫兄弟节点被先前裁切移除导致的索引漂移。
+ */
+function resolveElementCut(node: Node): { container: Node; offset: number } | null {
+  const parent = node.parentNode;
+  if (!parent) return null;
+  return { container: parent, offset: Array.prototype.indexOf.call(parent.childNodes, node) };
 }
 
 interface LineAtom {
@@ -415,7 +429,20 @@ export async function buildCardPages(
         (parseFloat(ts.marginTop) || 0) +
         (parseFloat(ts.marginBottom) || 0);
     }
-    const capacity = Math.max(120, targetHeight - padTop - padBottom - FOOTER_SLOT_PX);
+    // 页脚槽：探测页脚实测高度（显示与不显示水印容量一致）
+    const existingFooter = fullCard.querySelector('.card-footer') as HTMLElement | null;
+    let footerSlot: number;
+    if (existingFooter) {
+      footerSlot = existingFooter.getBoundingClientRect().height;
+    } else {
+      const probeFooter = createFooter(FOOTER_PROBE_TEXT, cfg.watermarkPosition);
+      probeFooter.style.position = 'absolute';
+      probeFooter.style.visibility = 'hidden';
+      fullCard.appendChild(probeFooter);
+      footerSlot = probeFooter.getBoundingClientRect().height;
+      fullCard.removeChild(probeFooter);
+    }
+    const capacity = Math.max(120, targetHeight - padTop - padBottom - footerSlot);
     const firstCapacity = Math.max(100, capacity - titleSlot);
 
     // ========== Atomize：从真实渲染树提取线原子 ==========
@@ -442,15 +469,24 @@ export async function buildCardPages(
     const atoms: LineAtom[] = [];
 
     const pushAtom = (cut: LayoutCut, top: number, bottom: number, keepWithNext: boolean) => {
+      if ((globalThis as any).__INKROLL_DEBUG_PAGINATION) {
+        const c = cut.node;
+        const snippet =
+          c.nodeType === 3
+            ? JSON.stringify((c.textContent || '').slice(cut.offset, cut.offset + 14))
+            : `<${(c as HTMLElement).tagName}>`;
+        console.log(
+          `[atom] y=${top.toFixed(1)}~${bottom.toFixed(1)} keep=${keepWithNext ? 1 : 0} @${snippet}`
+        );
+      }
       // 断点恰好落在某 li 内容起点时，提升到 li 元素边界（最外层未开始的 li 优先），
       // 避免页尾留下只渲染 marker 的空 li，也保证内容所在页正确显示序号
       let liftTo: HTMLElement | null = null;
       for (const e of liStack) {
         if (!e.started) liftTo = e.el;
       }
-      if (liftTo && liftTo.parentNode) {
-        const idx = Array.prototype.indexOf.call(liftTo.parentNode.childNodes, liftTo);
-        cut = { container: liftTo.parentNode, offset: idx };
+      if (liftTo) {
+        cut = { node: liftTo, offset: BEFORE_ELEMENT };
       }
       const continuedLiCount = liStack.filter((e) => e.started).length;
       atoms.push({ startCut: cut, top, bottom, keepWithNext, continuedLiCount });
@@ -499,8 +535,6 @@ export async function buildCardPages(
         p = p.parentNode;
       }
       const len = textNode.length;
-      let lineTop: number | null = null;
-      let lineBottom: number | null = null;
       const strut = strutOf(textNode);
       for (let i = 0; i < len; i++) {
         const r = document.createRange();
@@ -508,22 +542,27 @@ export async function buildCardPages(
         r.setEnd(textNode, i + 1);
         const rect = r.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) continue;
-        if (lineTop === null || rect.top - lineTop > LINE_TOP_EPSILON) {
-          if (openLine) openLine.lineBoxH = rect.top - openLine.top; // 相邻行距 = 精确行盒高
-          closeLine();
-          openLine = {
-            cut: { container: textNode, offset: i },
-            top: rect.top,
-            bottom: rect.bottom,
-            strut,
-            lineBoxH: strut,
-          };
-          lineTop = rect.top;
-          lineBottom = rect.bottom;
-        } else {
-          if (rect.bottom > lineBottom!) lineBottom = rect.bottom;
-          if (openLine && rect.bottom > openLine.bottom) openLine.bottom = rect.bottom;
+        if (
+          openLine &&
+          rect.top >= openLine.top - LINE_TOP_EPSILON &&
+          rect.top <= openLine.top + LINE_TOP_EPSILON
+        ) {
+          // 同一视觉行的后续片段（跨行内元素，如粗体→常规文字、上/下标）：
+          // 延长当前行原子，绝不在此产生断点，否则整行会被从中间切开
+          if (rect.bottom > openLine.bottom) openLine.bottom = rect.bottom;
+          continue;
         }
+        if (openLine && rect.top > openLine.top + LINE_TOP_EPSILON) {
+          openLine.lineBoxH = rect.top - openLine.top; // 相邻行距 = 精确行盒高
+        }
+        closeLine(); // 真正的新行（含任何异常位移的防御性收拢）
+        openLine = {
+          cut: { node: textNode, offset: i },
+          top: rect.top,
+          bottom: rect.bottom,
+          strut,
+          lineBoxH: strut,
+        };
       }
     };
 
@@ -552,7 +591,7 @@ export async function buildCardPages(
           if (atomic || heading) {
             const rect = el.getBoundingClientRect();
             pushAtom(
-              { container, offset: childIndex },
+              { node: el, offset: BEFORE_ELEMENT },
               rect.top,
               rect.bottom,
               heading
@@ -568,7 +607,7 @@ export async function buildCardPages(
           // 块产出了高度但没有任何可拆原子（如仅含公式/图片的段落）→ 整块原子
           if (atoms.length === countBefore && el.getBoundingClientRect().height > 0.5) {
             const rect = el.getBoundingClientRect();
-            pushAtom({ container, offset: childIndex }, rect.top, rect.bottom, false);
+            pushAtom({ node: el, offset: BEFORE_ELEMENT }, rect.top, rect.bottom, false);
           }
           return;
         }
@@ -650,14 +689,28 @@ export async function buildCardPages(
     };
 
     const resultCards: HTMLElement[] = [];
+    // 文本切点的偏移平移表：head 裁切把文本节点截去左半后，原始偏移需平移才能继续使用
+    const cutOffsetAdjust = new Map<Node, number>();
+    const resolveTextOffset = (node: Node, original: number): number =>
+      original - (cutOffsetAdjust.get(node) || 0);
 
     for (let p = 0; p < totalPages; p++) {
       const startAtom = pageStarts[p];
       // 活树只切头：移除本页之前的内容，剩余树 = 本页及之后所有页
       const head = document.createRange();
       head.setStart(bodyEl, 0);
-      head.setEnd(startAtom.startCut.container, startAtom.startCut.offset);
+      const sc = startAtom.startCut;
+      if (sc.offset === BEFORE_ELEMENT) {
+        const r = resolveElementCut(sc.node);
+        if (!r) continue;
+        head.setEnd(r.container, r.offset);
+      } else {
+        head.setEnd(sc.node, resolveTextOffset(sc.node, sc.offset));
+      }
       head.deleteContents();
+      if (sc.offset !== BEFORE_ELEMENT && sc.node.nodeType === 3) {
+        cutOffsetAdjust.set(sc.node, sc.offset);
+      }
 
       // 此刻 bodyEl 内容 = 本页及之后；克隆后再在克隆上切尾，得到恰好本页
       const pageBody = bodyEl.cloneNode(true) as HTMLElement;
@@ -677,17 +730,24 @@ export async function buildCardPages(
 
       const endCut = pageEndCuts[p];
       if (endCut) {
-        const endPath = pathFrom(bodyEl, endCut.container);
+        const endPath = pathFrom(bodyEl, endCut.node);
         let en: Node = pageBody;
         for (const idx of endPath) en = en.childNodes[idx];
         const tail = document.createRange();
-        tail.setStart(en, endCut.offset);
+        if (endCut.offset === BEFORE_ELEMENT) {
+          const r = resolveElementCut(en);
+          if (!r) continue;
+          tail.setStart(r.container, r.offset);
+        } else {
+          // 克隆树与活树同步截断，平移量一致，直接套用活树的平移表
+          tail.setStart(en, resolveTextOffset(endCut.node, endCut.offset));
+        }
         tail.setEnd(pageBody, pageBody.childNodes.length);
         tail.deleteContents();
       }
 
       // 续排标注：隐藏跨页 li 的 marker；ol 以首项逻辑序号 start 续排
-      const startPath = pathFrom(bodyEl, startAtom.startCut.container);
+      const startPath = pathFrom(bodyEl, startAtom.startCut.node);
       let cn: Node = pageBody;
       for (const idx of startPath) cn = cn.childNodes[idx];
       const cutParent = cn.nodeType === 3 ? cn.parentNode! : cn;
