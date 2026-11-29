@@ -18,6 +18,7 @@ inkroll-monorepo/
 │                             # - 唯一的排版与样式事实源 (inkroll.css)
 │                             # - SVG foreignObject -> Canvas 高清导出
 │                             # - 零前端框架依赖，体积轻量
+│                             # 排版引擎约束模型与正确性陷阱：docs/RENDERING.md（改 buildCardPages 前必读）
 │
 └── apps/
     ├── web/                  # 豪华皮肤：React 19 全功能 Web 应用
