@@ -265,10 +265,51 @@ export const SCENE_SPECS: Record<ScenePreset, SceneSpec> = {
 };
 
 /**
- * 智能场景分页引擎：按照指定场景规格（默认小红书 1242×1660），
- * 在完整段落/块边界处安全断页，绝不断字断行；所有切片卡片统一高度、页脚齐平沉底，
- * 彻底规避多图滑动抖动与平台压缩变形问题。
+ * 排版约束结构：帧(Frame) × 线原子(Line Atoms) × 约束(Constraints) × 均衡分配(Allocation)。
+ *
+ * - Frame：卡片几何（宽高、内边距、标题槽、页脚槽）全部来自场景规格与真实卡片样式，
+ *   不同场景只是这组参数的投影，算法本身不感知场景。页脚槽恒定，与水印开关无关。
+ * - Atomize：完整内容在真实帧中渲染一次，用 Range API 从真实渲染树读出每个行盒的精确
+ *   位置——度量环境就是渲染环境，不存在第二个测量上下文，高度误差为零。
+ *   不可拆块（标题/代码/表格/图片/公式/分割线/嵌入媒体）整块作为单原子。
+ * - Constraints：断点只能落在相邻原子之间；标题类原子带 keep-with-next，不作页尾。
+ * - Allocation：N = ⌈H ÷ 容量⌉，每页目标高度 = H ÷ N，在合法断点中取距目标最近者；
+ *   最后一页装剩余、不足留白。页高按真实行高精确切分，构造上不溢出。
+ * - Assemble：用 Range.extractContents 在行盒边界渐进切片，行内样式（加粗等）由浏览器
+ *   原生正确闭合/重开；列表项跨页续排不显示 marker，ol 以原逻辑序号 start 续排。
  */
+
+/** 页脚槽恒定高度：不随水印显示与否变化，保证每页正文容量稳定一致 */
+const FOOTER_SLOT_PX = 44;
+
+/** 行盒判定阈值：行距远大于行内上下标（~ ^）造成的少量纵向偏移 */
+const LINE_TOP_EPSILON = 10;
+
+interface LayoutCut {
+  container: Node;
+  offset: number;
+}
+
+interface LineAtom {
+  /** 原子内容起点（exclusive 边界），即上一断点位置 */
+  startCut: LayoutCut;
+  top: number;
+  bottom: number;
+  /** 标题类原子：不得作为页尾（keep-with-next） */
+  keepWithNext: boolean;
+  /** 原子起点处"内容已开始"的 li 祖先数（这些 li 在续排页需隐藏 marker） */
+  continuedLiCount: number;
+}
+
+function isAtomicBlockEl(el: HTMLElement, selector: string): boolean {
+  try {
+    if (el.matches?.(selector)) return true;
+    return !!el.querySelector?.(selector);
+  } catch {
+    return false;
+  }
+}
+
 export async function buildCardPages(
   markdown: string,
   options?: InkrollOptions,
@@ -281,7 +322,6 @@ export async function buildCardPages(
   const sceneKey = options?.scene || cfg.scene || 'xiaohongshu';
   const scene = SCENE_SPECS[sceneKey] || SCENE_SPECS.xiaohongshu;
 
-  // 严格采用场景标准逻辑宽高与导出像素
   const targetWidth = scene.width;
   const targetHeight = scene.height;
   const exportTargetW = scene.exportWidth;
@@ -293,7 +333,7 @@ export async function buildCardPages(
     await processMermaid(fullCard, extensions);
   }
 
-  // 统一卡片为 flex 容器，使得正文与页脚自适应且画幅严格统一
+  // 统一卡片为 flex 容器：正文自适应、页脚沉底，画幅严格统一
   const formatPagedCard = (card: HTMLElement) => {
     card.style.display = 'flex';
     card.style.flexDirection = 'column';
@@ -304,7 +344,6 @@ export async function buildCardPages(
     card.style.maxHeight = `${Math.round(targetHeight)}px`;
     card.style.overflow = 'hidden';
 
-    // 绑定高精度光栅化元数据
     card.setAttribute('data-target-width', String(targetWidth));
     card.setAttribute('data-target-height', String(targetHeight));
     card.setAttribute('data-export-width', String(exportTargetW));
@@ -321,338 +360,386 @@ export async function buildCardPages(
     }
   };
 
+  const buildTitleBox = (): HTMLElement | null => {
+    if (!cfg.showTitle || !cfg.titleText) return null;
+    const titleBox = document.createElement('div');
+    titleBox.className = 'card-title';
+    const titleH = document.createElement('h1');
+    titleH.textContent = cfg.titleText;
+    titleBox.appendChild(titleH);
+    return titleBox;
+  };
+
+  const appendFooter = (card: HTMLElement, page: number, total: number) => {
+    if (!cfg.showWatermark || !cfg.watermarkText) return;
+    const text = total > 1 ? `${page} / ${total} · ${cfg.watermarkText}` : cfg.watermarkText;
+    card.appendChild(createFooter(text, cfg.watermarkPosition));
+  };
+
   // 非浏览器环境安全降级为单卡片
   if (typeof document === 'undefined' || !document.body) {
     formatPagedCard(fullCard);
     return [fullCard];
   }
 
-  const bodyEl = fullCard.querySelector('.md-body');
-  if (!bodyEl) {
+  const bodyEl = fullCard.querySelector('.md-body') as HTMLElement | null;
+  if (!bodyEl || bodyEl.children.length === 0) {
     formatPagedCard(fullCard);
     return [fullCard];
   }
 
-  const children = Array.from(bodyEl.children) as HTMLElement[];
-  if (children.length === 0) {
-    formatPagedCard(fullCard);
-    return [fullCard];
-  }
+  // ========== Frame：离屏挂载真实原型卡，度量与渲染同一环境 ==========
+  const host = document.createElement('div');
+  host.style.cssText =
+    `position:fixed;left:-99999px;top:0;width:${targetWidth}px;pointer-events:none;opacity:0;z-index:-1;`;
+  host.appendChild(fullCard);
+  document.body.appendChild(host);
 
-  // 1. 细粒度行级/条目级流元素模型（行驱动拆解）
-  type FlowItem =
-    | {
-        type: 'block';
-        element: HTMLElement;
-      }
-    | {
-        type: 'list-item';
-        element: HTMLLIElement;
-        listTag: 'ul' | 'ol';
-        listClass: string;
-        index: number;
-      };
+  try {
+    try {
+      if (document.fonts?.ready) await document.fonts.ready;
+    } catch {
+      /* ignore */
+    }
 
-  const flowItems: FlowItem[] = [];
-  for (const child of children) {
-    const tag = child.tagName.toLowerCase();
-    if (tag === 'ul' || tag === 'ol') {
-      const listTag = tag as 'ul' | 'ol';
-      const listClass = child.className || '';
-      const lis = Array.from(child.children) as HTMLLIElement[];
-      lis.forEach((li, idx) => {
-        flowItems.push({
-          type: 'list-item',
-          element: li,
-          listTag,
-          listClass,
-          index: idx + 1,
-        });
+    // 帧参数全部读取真实样式，不使用散落常数
+    const cardStyle = getComputedStyle(fullCard);
+    const padTop = parseFloat(cardStyle.paddingTop) || 0;
+    const padBottom = parseFloat(cardStyle.paddingBottom) || 0;
+    let titleSlot = 0;
+    const titleBoxEl = fullCard.querySelector('.card-title') as HTMLElement | null;
+    if (titleBoxEl) {
+      const ts = getComputedStyle(titleBoxEl);
+      titleSlot =
+        titleBoxEl.getBoundingClientRect().height +
+        (parseFloat(ts.marginTop) || 0) +
+        (parseFloat(ts.marginBottom) || 0);
+    }
+    const capacity = Math.max(120, targetHeight - padTop - padBottom - FOOTER_SLOT_PX);
+    const firstCapacity = Math.max(100, capacity - titleSlot);
+
+    // ========== Atomize：从真实渲染树提取线原子 ==========
+    const ATOMIC_SEL =
+      'img,pre,table,svg,canvas,hr,iframe,video,audio,object,embed,' +
+      '.katex-display,.md-mermaid-block,.md-code-block,.md-img-wrap';
+    const HEADING_SEL = 'h1,h2,h3,h4,h5,h6';
+    // 数学公式/图形子树：不深入，其内部不产生断点，行位置由宿主行承载
+    const OPAQUE_SEL = '.katex, .katex-display, svg, math, pre';
+
+    // 列表项逻辑序号（data 属性随 cloneNode 保留，供续排页 start 校正）
+    bodyEl.querySelectorAll('ol').forEach((ol) => {
+      const base = parseInt(ol.getAttribute('start') || '1', 10) || 1;
+      Array.from(ol.children).forEach((li, i) => {
+        (li as HTMLElement).setAttribute('data-li-index', String(base + i));
       });
-    } else {
-      flowItems.push({
-        type: 'block',
-        element: child,
+    });
+
+    interface LiEntry {
+      el: HTMLElement;
+      started: boolean;
+    }
+    const liStack: LiEntry[] = [];
+    const atoms: LineAtom[] = [];
+
+    const pushAtom = (cut: LayoutCut, top: number, bottom: number, keepWithNext: boolean) => {
+      // 断点恰好落在某 li 内容起点时，提升到 li 元素边界（最外层未开始的 li 优先），
+      // 避免页尾留下只渲染 marker 的空 li，也保证内容所在页正确显示序号
+      let liftTo: HTMLElement | null = null;
+      for (const e of liStack) {
+        if (!e.started) liftTo = e.el;
+      }
+      if (liftTo && liftTo.parentNode) {
+        const idx = Array.prototype.indexOf.call(liftTo.parentNode.childNodes, liftTo);
+        cut = { container: liftTo.parentNode, offset: idx };
+      }
+      const continuedLiCount = liStack.filter((e) => e.started).length;
+      atoms.push({ startCut: cut, top, bottom, keepWithNext, continuedLiCount });
+      liStack.forEach((e) => {
+        e.started = true;
       });
-    }
-  }
+    };
 
-  // 2. 挂载到离屏容器中，通过浏览器真实渲染树做 100% 精确度量（天然融合 CSS 外边距折叠与行高）
-  const measureHost = document.createElement('div');
-  measureHost.className = fullCard.className;
-  measureHost.style.cssText =
-    `position:fixed;left:-99999px;top:0;width:${targetWidth}px;overflow:hidden;pointer-events:none;opacity:0;z-index:-1;`;
-  const measureBody = createBodyContainer(cfg);
-  measureHost.appendChild(measureBody);
-  document.body.appendChild(measureHost);
+    const isBlockLevel = (el: HTMLElement): boolean => {
+      const d = getComputedStyle(el).display;
+      return d !== 'inline' && d !== 'inline-block' && d !== 'contents';
+    };
 
-  const mountFlowItem = (container: HTMLElement, item: FlowItem): HTMLElement => {
-    if (item.type === 'list-item') {
-      const last = container.lastElementChild as HTMLElement | null;
-      let targetList: HTMLElement;
-      if (last && last.tagName.toLowerCase() === item.listTag) {
-        targetList = last;
-      } else {
-        targetList = document.createElement(item.listTag);
-        if (item.listClass) targetList.className = item.listClass;
-        if (item.listTag === 'ol' && item.index > 1) {
-          targetList.setAttribute('start', String(item.index));
-        }
-        container.appendChild(targetList);
+    /** 打开/收拢当前行盒；跨行内元素的同一视觉行合并为一个原子 */
+    let openLine: { cut: LayoutCut; top: number; bottom: number; strut: number; lineBoxH: number } | null =
+      null;
+
+    // 行盒高度：优先用相邻行距（精确），末行退化为宿主块的 strut 行高
+    const strutOf = (textNode: Text): number => {
+      let el = textNode.parentElement;
+      while (el && el !== bodyEl.parentElement) {
+        const d = getComputedStyle(el).display;
+        if (d !== 'inline' && d !== 'inline-block' && d !== 'contents') break;
+        el = el.parentElement;
       }
-      const li = item.element.cloneNode(true) as HTMLElement;
-      targetList.appendChild(li);
-      return li;
-    } else {
-      const el = item.element.cloneNode(true) as HTMLElement;
-      container.appendChild(el);
-      return el;
-    }
-  };
+      const lh = parseFloat(getComputedStyle(el || bodyEl).lineHeight);
+      return isFinite(lh) ? lh : 0;
+    };
 
-  const unmountLastFlowItem = (container: HTMLElement, item: FlowItem) => {
-    if (item.type === 'list-item') {
-      const last = container.lastElementChild as HTMLElement | null;
-      if (last && last.tagName.toLowerCase() === item.listTag) {
-        const lastLi = last.lastElementChild;
-        if (lastLi) last.removeChild(lastLi);
-        if (last.children.length === 0) {
-          container.removeChild(last);
-        }
+    const closeLine = () => {
+      if (!openLine) return;
+      // 行盒坐标：字形墨迹边界 → 行盒边界（含半行距），与浏览器实际渲染高度严格一致
+      const glyphH = openLine.bottom - openLine.top;
+      const lineBoxH = Math.max(openLine.lineBoxH, openLine.strut, glyphH);
+      const leadHalf = Math.max(0, (lineBoxH - glyphH) / 2);
+      pushAtom(openLine.cut, openLine.top - leadHalf, openLine.top - leadHalf + lineBoxH, false);
+      openLine = null;
+    };
+
+    const collectTextLines = (textNode: Text): void => {
+      // 数学公式/代码内部的文本不参与行判定（其位置由宿主行承载）
+      let p: Node | null = textNode.parentNode;
+      while (p && p !== bodyEl) {
+        const el = p as HTMLElement;
+        if (el.matches?.(OPAQUE_SEL)) return;
+        p = p.parentNode;
       }
-    } else {
-      const last = container.lastElementChild;
-      if (last) container.removeChild(last);
-    }
-  };
-
-  // 段落句级/行级安全拆分器：当长段落跨页时，拆出当前页能容纳的最大句段
-  const trySplitParagraph = (
-    p: HTMLElement,
-    maxAllowedHeight: number
-  ): { fitPart: HTMLElement; remainPart: HTMLElement } | null => {
-    if (p.querySelector('img, pre, svg, table, canvas')) return null;
-
-    const rawHtml = p.innerHTML;
-    let chunks = rawHtml.split(/(?<=[。！？；\n])/);
-    if (chunks.length <= 1) {
-      chunks = rawHtml.split(/(?<=[，,、])/);
-      if (chunks.length <= 1) return null;
-    }
-
-    let bestFitIndex = -1;
-    for (let i = 1; i < chunks.length; i++) {
-      const testP = p.cloneNode(false) as HTMLElement;
-      testP.innerHTML = chunks.slice(0, i).join('');
-      measureBody.appendChild(testP);
-      const currentH = measureBody.getBoundingClientRect().height;
-      measureBody.removeChild(testP);
-      if (currentH <= maxAllowedHeight) {
-        bestFitIndex = i;
-      } else {
-        break;
-      }
-    }
-
-    if (bestFitIndex <= 0) return null;
-
-    const fitP = p.cloneNode(false) as HTMLElement;
-    fitP.innerHTML = chunks.slice(0, bestFitIndex).join('');
-
-    const remainP = p.cloneNode(false) as HTMLElement;
-    remainP.innerHTML = chunks.slice(bestFitIndex).join('');
-
-    return { fitPart: fitP, remainPart: remainP };
-  };
-
-  const isOrphanCandidate = (el: HTMLElement): boolean => {
-    const tag = el.tagName.toLowerCase();
-    if (['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(tag)) return true;
-    const text = (el.textContent || '').trim();
-    // 仅针对短引导行（<= 15 字且以冒号结尾，如“在计算机里：”或“例如：”）
-    if (text.length <= 15 && (text.endsWith('：') || text.endsWith(':'))) {
-      return true;
-    }
-    return false;
-  };
-
-  // 3. 计算单页净正文容积
-  const paddingMap: Record<string, number> = { compact: 40, normal: 56, spacious: 72 };
-  const padH = paddingMap[cfg.padding] || 56;
-  const footerH = 44; // 恒定预留页脚槽位
-  const titleH = cfg.showTitle && cfg.titleText ? 64 : 0;
-
-  const pageCapacity = Math.max(200, targetHeight - padH - footerH);
-  const firstPageCapacity = Math.max(150, pageCapacity - titleH);
-
-  // 预判整篇总高：在真实容器中挂载全部内容，若单页即可完整容纳直接返回单卡片
-  measureBody.innerHTML = '';
-  for (const it of flowItems) {
-    mountFlowItem(measureBody, it);
-  }
-  const totalContentHeight = measureBody.getBoundingClientRect().height;
-  measureBody.innerHTML = '';
-
-  if (totalContentHeight <= firstPageCapacity) {
-    document.body.removeChild(measureHost);
-    formatPagedCard(fullCard);
-    return [fullCard];
-  }
-
-  // 4. 行驱动充盈贪心排版引擎（精确基于真实渲染容器高度）
-  const pageGroups: FlowItem[][] = [];
-  let currentPageItems: FlowItem[] = [];
-  measureBody.innerHTML = '';
-
-  const queue: FlowItem[] = [...flowItems];
-
-  while (queue.length > 0) {
-    const item = queue.shift()!;
-    const isFirst = pageGroups.length === 0;
-    const maxLimit = isFirst ? firstPageCapacity : pageCapacity;
-
-    // 4.1 挂载进离屏度量容器测试是否能放入
-    mountFlowItem(measureBody, item);
-    const measuredH = measureBody.getBoundingClientRect().height;
-
-    if (measuredH <= maxLimit) {
-      currentPageItems.push(item);
-      continue;
-    }
-
-    // 4.2 放不下时，撤出该项
-    unmountLastFlowItem(measureBody, item);
-
-    // 4.3 尝试句级/行级拆分段落
-    if (item.type === 'block' && item.element.tagName.toLowerCase() === 'p') {
-      const splitRes = trySplitParagraph(item.element, maxLimit);
-      if (splitRes) {
-        mountFlowItem(measureBody, { type: 'block', element: splitRes.fitPart });
-        currentPageItems.push({ type: 'block', element: splitRes.fitPart });
-        queue.unshift({ type: 'block', element: splitRes.remainPart });
-
-        pageGroups.push(currentPageItems);
-        currentPageItems = [];
-        measureBody.innerHTML = '';
-        continue;
-      }
-    }
-
-    // 4.4 无法拆分或剩余空间不足
-    if (currentPageItems.length > 0) {
-      // 孤行短标题/引导冒号保护：避免小标题独自孤悬在页面最底端
-      const last = currentPageItems[currentPageItems.length - 1];
-      if (isOrphanCandidate(last.element) && currentPageItems.length > 1) {
-        const orphan = currentPageItems.pop()!;
-        unmountLastFlowItem(measureBody, orphan);
-        queue.unshift(item);
-        queue.unshift(orphan);
-        pageGroups.push(currentPageItems);
-        currentPageItems = [];
-        measureBody.innerHTML = '';
-        continue;
-      }
-
-      queue.unshift(item);
-      pageGroups.push(currentPageItems);
-      currentPageItems = [];
-      measureBody.innerHTML = '';
-    } else {
-      // 单项本身极高（如特大图表或代码块），本页为空时强制承接
-      mountFlowItem(measureBody, item);
-      currentPageItems.push(item);
-      pageGroups.push(currentPageItems);
-      currentPageItems = [];
-      measureBody.innerHTML = '';
-    }
-  }
-
-  if (currentPageItems.length > 0) {
-    pageGroups.push(currentPageItems);
-  }
-
-  document.body.removeChild(measureHost);
-
-  // 5. 清理各页首尾无意义的孤悬分割线
-  for (const group of pageGroups) {
-    while (
-      group.length > 0 &&
-      group[group.length - 1].type === 'block' &&
-      group[group.length - 1].element.tagName.toLowerCase() === 'hr'
-    ) {
-      group.pop();
-    }
-    while (
-      group.length > 0 &&
-      group[0].type === 'block' &&
-      group[0].element.tagName.toLowerCase() === 'hr'
-    ) {
-      group.shift();
-    }
-  }
-
-  if (pageGroups.length <= 1) {
-    formatPagedCard(fullCard);
-    return [fullCard];
-  }
-
-  // 6. 装配各切片页 DOM
-  const appendItemsToBody = (body: HTMLElement, items: FlowItem[]) => {
-    let currentList: { tag: 'ul' | 'ol'; listClass: string; el: HTMLElement } | null = null;
-
-    for (const item of items) {
-      if (item.type === 'list-item') {
-        if (
-          !currentList ||
-          currentList.tag !== item.listTag ||
-          currentList.listClass !== item.listClass
-        ) {
-          currentList = {
-            tag: item.listTag,
-            listClass: item.listClass,
-            el: document.createElement(item.listTag),
+      const len = textNode.length;
+      let lineTop: number | null = null;
+      let lineBottom: number | null = null;
+      const strut = strutOf(textNode);
+      for (let i = 0; i < len; i++) {
+        const r = document.createRange();
+        r.setStart(textNode, i);
+        r.setEnd(textNode, i + 1);
+        const rect = r.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (lineTop === null || rect.top - lineTop > LINE_TOP_EPSILON) {
+          if (openLine) openLine.lineBoxH = rect.top - openLine.top; // 相邻行距 = 精确行盒高
+          closeLine();
+          openLine = {
+            cut: { container: textNode, offset: i },
+            top: rect.top,
+            bottom: rect.bottom,
+            strut,
+            lineBoxH: strut,
           };
-          if (item.listClass) currentList.el.className = item.listClass;
-          if (item.listTag === 'ol' && item.index > 1) {
-            currentList.el.setAttribute('start', String(item.index));
-          }
-          body.appendChild(currentList.el);
+          lineTop = rect.top;
+          lineBottom = rect.bottom;
+        } else {
+          if (rect.bottom > lineBottom!) lineBottom = rect.bottom;
+          if (openLine && rect.bottom > openLine.bottom) openLine.bottom = rect.bottom;
         }
-        currentList.el.appendChild(item.element.cloneNode(true));
-      } else {
-        currentList = null;
-        body.appendChild(item.element.cloneNode(true));
       }
+    };
+
+    const walkContainer = (container: HTMLElement): void => {
+      Array.from(container.childNodes).forEach((node, childIndex) => {
+        if (node.nodeType === 3) {
+          collectTextLines(node as Text);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const el = node as HTMLElement;
+
+        // 数学/图形子树整体不深入：无论行内还是块级，都不产生断点
+        try {
+          if (el.matches?.(OPAQUE_SEL)) return;
+        } catch {
+          /* ignore */
+        }
+
+        const atomic = isAtomicBlockEl(el, ATOMIC_SEL);
+        const heading = el.matches?.(HEADING_SEL) ?? false;
+
+        if (isBlockLevel(el)) {
+          // 块级边界必断行
+          closeLine();
+          if (atomic || heading) {
+            const rect = el.getBoundingClientRect();
+            pushAtom(
+              { container, offset: childIndex },
+              rect.top,
+              rect.bottom,
+              heading
+            );
+            return;
+          }
+          const isLi = el.tagName === 'LI';
+          if (isLi) liStack.push({ el, started: false });
+          const countBefore = atoms.length;
+          walkContainer(el);
+          if (isLi) liStack.pop();
+          closeLine();
+          // 块产出了高度但没有任何可拆原子（如仅含公式/图片的段落）→ 整块原子
+          if (atoms.length === countBefore && el.getBoundingClientRect().height > 0.5) {
+            const rect = el.getBoundingClientRect();
+            pushAtom({ container, offset: childIndex }, rect.top, rect.bottom, false);
+          }
+          return;
+        }
+
+        // 行内元素：不结束当前行，继续深入
+        walkContainer(el);
+      });
+    };
+
+    walkContainer(bodyEl);
+    closeLine();
+
+    if (atoms.length === 0) {
+      formatPagedCard(fullCard);
+      return [fullCard];
     }
-  };
 
-  const totalPages = pageGroups.length;
-  const resultCards: HTMLElement[] = [];
-
-  for (let i = 0; i < totalPages; i++) {
-    const card = createCardFrame({ ...cfg, cardWidth: targetWidth }, theme, vars);
-
-    if (i === 0 && cfg.showTitle && cfg.titleText) {
-      const titleBox = document.createElement('div');
-      titleBox.className = 'card-title';
-      const titleH = document.createElement('h1');
-      titleH.textContent = cfg.titleText;
-      titleBox.appendChild(titleH);
-      card.appendChild(titleBox);
+    // ========== Allocation：均衡分配 ==========
+    const H = atoms[atoms.length - 1].bottom - atoms[0].top;
+    if (H <= firstCapacity) {
+      document.body.removeChild(host);
+      formatPagedCard(fullCard);
+      return [fullCard];
     }
 
-    const body = createBodyContainer(cfg);
-    appendItemsToBody(body, pageGroups[i]);
-    card.appendChild(body);
+    const N = Math.max(1, Math.ceil((H - 1e-6) / capacity));
+    const target = H / N;
 
-    if (cfg.showWatermark && cfg.watermarkText) {
-      const pageWatermark = `${i + 1} / ${totalPages} · ${cfg.watermarkText}`;
-      card.appendChild(createFooter(pageWatermark, cfg.watermarkPosition));
+    const pageStarts: LineAtom[] = [];
+    const pageEndCuts: (LayoutCut | null)[] = [];
+    let s = 0;
+    let pageIdx = 0;
+    while (s < atoms.length) {
+      const cap = pageIdx === 0 ? firstCapacity : capacity;
+      const takeRest = pageIdx >= N - 1;
+      const startTop = atoms[s].top;
+
+      // 容量上限内最大合法页尾（keep-with-next 原子不作页尾）
+      let maxE = s;
+      while (maxE + 1 < atoms.length && atoms[maxE + 1].bottom - startTop <= cap + 1e-6) {
+        maxE++;
+      }
+      while (maxE > s && atoms[maxE].keepWithNext) maxE--;
+
+      let e = maxE;
+      if (!takeRest) {
+        // 在合法断点中取距均衡目标最近者
+        const ideal = startTop + target;
+        let bestDiff = Infinity;
+        for (let t = s; t <= maxE; t++) {
+          const d = Math.abs(atoms[t].bottom - ideal);
+          if (d < bestDiff) {
+            bestDiff = d;
+            e = t;
+          }
+        }
+        while (e > s && atoms[e].keepWithNext) e--;
+      }
+
+      pageStarts.push(atoms[s]);
+      pageEndCuts.push(atoms[e + 1] ? atoms[e + 1].startCut : null);
+      s = e + 1;
+      pageIdx++;
+      if (pageIdx > N + 8) break; // 防御性上限，正常路径不触达
     }
 
-    formatPagedCard(card);
-    resultCards.push(card);
+    const totalPages = pageEndCuts.length;
+
+    // ========== Assemble：行盒边界渐进切片 ==========
+    const pathFrom = (root: Node, node: Node): number[] => {
+      const path: number[] = [];
+      let n: Node = node;
+      while (n !== root && n.parentNode) {
+        const parent = n.parentNode;
+        path.unshift(Array.prototype.indexOf.call(parent.childNodes, n));
+        n = parent;
+      }
+      return path;
+    };
+
+    const resultCards: HTMLElement[] = [];
+
+    for (let p = 0; p < totalPages; p++) {
+      const startAtom = pageStarts[p];
+      // 活树只切头：移除本页之前的内容，剩余树 = 本页及之后所有页
+      const head = document.createRange();
+      head.setStart(bodyEl, 0);
+      head.setEnd(startAtom.startCut.container, startAtom.startCut.offset);
+      head.deleteContents();
+
+      // 此刻 bodyEl 内容 = 本页及之后；克隆后再在克隆上切尾，得到恰好本页
+      const pageBody = bodyEl.cloneNode(true) as HTMLElement;
+
+      // 页断点处前后的纵向 margin 无意义，且在弹性格式化上下文中不会折叠出体；
+      // 沿首/尾元素链清零，保证页面内容高度与原子度量严格一致
+      let fe = pageBody.firstElementChild as HTMLElement | null;
+      while (fe) {
+        fe.style.marginTop = '0';
+        fe = fe.firstElementChild as HTMLElement | null;
+      }
+      let le = pageBody.lastElementChild as HTMLElement | null;
+      while (le) {
+        le.style.marginBottom = '0';
+        le = le.lastElementChild as HTMLElement | null;
+      }
+
+      const endCut = pageEndCuts[p];
+      if (endCut) {
+        const endPath = pathFrom(bodyEl, endCut.container);
+        let en: Node = pageBody;
+        for (const idx of endPath) en = en.childNodes[idx];
+        const tail = document.createRange();
+        tail.setStart(en, endCut.offset);
+        tail.setEnd(pageBody, pageBody.childNodes.length);
+        tail.deleteContents();
+      }
+
+      // 续排标注：隐藏跨页 li 的 marker；ol 以首项逻辑序号 start 续排
+      const startPath = pathFrom(bodyEl, startAtom.startCut.container);
+      let cn: Node = pageBody;
+      for (const idx of startPath) cn = cn.childNodes[idx];
+      const cutParent = cn.nodeType === 3 ? cn.parentNode! : cn;
+      const liChain: HTMLElement[] = [];
+      let up: Node | null = cutParent;
+      while (up && up !== pageBody) {
+        if (up.nodeType === 1 && (up as HTMLElement).tagName === 'LI') {
+          liChain.push(up as HTMLElement);
+        }
+        up = up.parentNode;
+      }
+      const suppress = Math.min(startAtom.continuedLiCount, liChain.length);
+      for (let k = 0; k < suppress; k++) {
+        liChain[k].style.listStyle = 'none';
+      }
+      pageBody.querySelectorAll('ol').forEach((ol) => {
+        const firstLi = ol.firstElementChild as HTMLElement | null;
+        const idx = firstLi?.getAttribute('data-li-index');
+        if (idx) ol.setAttribute('start', idx);
+      });
+
+      const card = createCardFrame({ ...cfg, cardWidth: targetWidth }, theme, vars);
+      if (p === 0) {
+        const tb = buildTitleBox();
+        if (tb) card.appendChild(tb);
+      }
+      card.appendChild(pageBody);
+      appendFooter(card, p + 1, totalPages);
+      formatPagedCard(card);
+      resultCards.push(card);
+    }
+
+    // ========== 校验（断言而非兜底）：逐页实测正文高度，超出即暴露引擎缺陷 ==========
+    const pageCaps = resultCards.map((_, i) => (i === 0 ? firstCapacity : capacity));
+    for (let i = 0; i < resultCards.length; i++) {
+      const card = resultCards[i];
+      host.appendChild(card);
+      const b = card.querySelector('.md-body') as HTMLElement | null;
+      if (b) {
+        const h = b.getBoundingClientRect().height;
+        if (h > pageCaps[i] + 0.5) {
+          console.warn(
+            `[inkroll] page ${i + 1}/${resultCards.length} overflow: body ${h.toFixed(1)}px > capacity ${pageCaps[i].toFixed(1)}px`
+          );
+        }
+      }
+      host.removeChild(card);
+    }
+
+    return resultCards;
+  } finally {
+    if (fullCard.parentNode === host) host.removeChild(fullCard);
+    if (host.parentNode === document.body) document.body.removeChild(host);
   }
-
-  return resultCards;
 }

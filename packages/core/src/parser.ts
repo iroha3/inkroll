@@ -128,6 +128,26 @@ export function createMarkdownParser(): any {
           continue;
         }
       }
+
+      // 紧凑列表项（tight list）：markdown-it 不为 li 内容包裹 paragraph token，
+      // 软换行会留在 inline children 中被渲染成同一行。与顶层段落保持一致，
+      // 将其拆分为 li 内的多个段落，保证列表项内的回车也能断行。
+      const isTightListItem =
+        token.type === 'inline' && i > 0 && state.tokens[i - 1].type === 'list_item_open';
+      if (isTightListItem) {
+        const groups = splitInlineChildren(token.children || []);
+        if (groups.length > 1) {
+          for (let g = 0; g < groups.length; g++) {
+            const open = new state.Token('paragraph_open', 'p', 1);
+            const inline = new state.Token('inline', '', 0);
+            inline.content = '';
+            inline.children = groups[g];
+            const close = new state.Token('paragraph_close', 'p', -1);
+            newTokens.push(open, inline, close);
+          }
+          continue;
+        }
+      }
       newTokens.push(token);
     }
     state.tokens = newTokens;

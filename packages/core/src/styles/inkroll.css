@@ -127,13 +127,15 @@
   margin: 2px 0;
   overflow-wrap: anywhere;
 }
-/* 针对列表项内部包裹的 p（loose list），强制行内并消除额外边距 */
+/* 列表项内部包裹的 p：块级展示，保留软换行拆段后的分行；段间仅留小间距保持紧凑 */
 .inkroll-card .md-body li > p,
 .md-body li > p {
   font-size: inherit !important;
   margin: 0;
-  display: inline;
+  display: block;
 }
+.inkroll-card .md-body li > p + p,
+.md-body li > p + p { margin-top: 4px; }
 .inkroll-card .md-body ul ::marker, .md-body ul ::marker { color: var(--md-muted); }
 
 /* 任务列表 */
